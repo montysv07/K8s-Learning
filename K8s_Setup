@@ -1,0 +1,175 @@
+# I have virtualbox installed on my windows laptop(32GB ram, i7) I want to practice kubernetes with 1 master and 1 worker node. Please help me to set up home lab. If   everything goes well , I will add anther node to k8 cluster.
+
+1. Give each VM two network adapters. This avoids the most common VirtualBox Kubernetes problem, where every VM has the same NAT IP (10.0.2.15) and the nodes can't talk to each other.
+
+Adapter 1: NAT, for internet access (apt, image pulls). - (If you change your router Ip will not change)
+Adapter 2: Host-Only (the default vboxnet0, 192.168.56.0/24), for node-to-node traffic and SSH from Windows.
+
+In VirtualBox, check File → Tools → Network Manager and confirm the host-only network exists.
+
+2. Create the VMs
+
+Create two VMs from the Ubuntu 22.04 Server ISO (minimal install, enable OpenSSH). Name the hostnames k8s-master and k8s-worker1. After install, set a static IP on the second adapter. Check the interface names with ip a; they are usually enp0s3 (NAT) and enp0s8 (host-only).
+
+/etc/netplan/01-hostonly.yaml (master shown; use .11 on the worker):
+
+yaml
+network:
+  version: 2
+  ethernets:
+    enp0s3:
+      dhcp4: true
+      nameservers:
+        addresses:
+          - 8.8.8.8
+          - 1.1.1.1
+    enp0s8:
+      dhcp4: no
+      addresses:
+        - 192.168.56.10/24
+
+sudo chmod 600 /etc/netplan/01-hostonly.yaml && sudo netplan apply      
+
+
+Add to /etc/hosts on both nodes (and your Windows hosts file if you like):
+
+192.168.56.10 k8s-master
+192.168.56.11 k8s-worker1
+
+3. Prep on ALL nodes
+
+- Swap off
+sudo swapoff -a
+sudo sed -i '/ swap / s/^/#/' /etc/fstab
+
+- Kernel modules and sysctl
+cat <<EOF | sudo tee /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+sudo modprobe overlay && sudo modprobe br_netfilter
+
+cat <<EOF | sudo tee /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+sudo sysctl --system
+
+- containerd with the systemd cgroup driver
+sudo apt-get update && sudo apt-get install -y containerd apt-transport-https ca-certificates curl gpg
+sudo mkdir -p /etc/containerd
+containerd config default | sudo tee /etc/containerd/config.toml >/dev/null
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+sudo systemctl restart containerd && sudo systemctl enable containerd
+
+- kubeadm, kubelet, kubectl
+- Set this to a current minor release (check kubernetes.io/releases)
+K8S_VERSION=v1.33
+sudo mkdir -p -m 755 /etc/apt/keyrings
+curl -fsSL https://pkgs.k8s.io/core:/stable:/$K8S_VERSION/deb/Release.key | sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/$K8S_VERSION/deb/ /" | sudo tee /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+sudo apt-get install -y kubelet kubeadm kubectl
+sudo apt-mark hold kubelet kubeadm kubectl
+
+- Make kubelet use the host-only IP (change per node)
+echo 'KUBELET_EXTRA_ARGS=--node-ip=192.168.56.10' | sudo tee /etc/default/kubelet
+
+On the worker, use --node-ip=192.168.56.11.
+
+Take a VirtualBox snapshot of both VMs here ("pre-kubeadm"). It makes rebuilds quick when you practice kubeadm reset, upgrades or break things.
+
+4. Initialise the control plane (master only)
+
+sudo kubeadm init \
+  --apiserver-advertise-address=192.168.56.10 \
+  --pod-network-cidr=10.244.0.0/16 \
+  --node-name=k8s-master
+
+---------#########################################################################----------------------
+Your Kubernetes control-plane has initialized successfully!
+
+To start using your cluster, you need to run the following as a regular user:
+
+  mkdir -p $HOME/.kube
+  sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+  sudo chown $(id -u):$(id -g) $HOME/.kube/config
+
+Alternatively, if you are the root user, you can run:
+
+  export KUBECONFIG=/etc/kubernetes/admin.conf
+
+You should now deploy a pod network to the cluster.
+Run "kubectl apply -f [podnetwork].yaml" with one of the options listed at:
+  https://kubernetes.io/docs/concepts/cluster-administration/addons/
+
+Then you can join any number of worker nodes by running the following on each as root:
+
+kubeadm join 192.168.56.10:6443 --token rjozvk.ldhh8hbh9b2hdurc \
+        --discovery-token-ca-cert-hash sha256:3ba037e5600784545734cae8ff49ac52a44ef3261010ee813cce62188478499a
+---------#########################################################################----------------------        
+
+mkdir -p $HOME/.kube
+sudo cp /etc/kubernetes/admin.conf $HOME/.kube/config
+sudo chown $(id -u):$(id -g) $HOME/.kube/config
+
+
+Install the CNI. I'm using Flannel because its default CIDR matches the one above:
+
+curl -LO https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+
+
+Open the file and, in the kube-flannel container args, add --iface=enp0s8. Without this, Flannel picks the NAT interface and cross-node pod traffic breaks.
+kubectl apply -f kube-flannel.yml
+
+5. Join the worker
+
+Run the kubeadm join ... command printed by kubeadm init on the worker with sudo. If you lost it, regenerate it on the master:
+kubeadm token create --print-join-command
+
+
+>>>> $ sudo kubeadm join 192.168.56.10:6443 --token rjozvk.ldhh8hbh9b2hdurc \
+        --discovery-token-ca-cert-hash sha256:3ba037e5600784545734cae8ff49ac52a44ef3261010ee813cce62188478499a
+[preflight] Running pre-flight checks
+[preflight] Reading configuration from the "kubeadm-config" ConfigMap in namespace "kube-system"...
+[preflight] Use 'kubeadm init phase upload-config --config your-config-file' to re-upload it.
+W1206 10:40:28.005068    3662 utils.go:69] The recommended value for "bindAddress" in "KubeProxyConfiguration" is: ::; the provided value is: 0.0.0
+[kubelet-start] Writing kubelet configuration to file "/var/lib/kubelet/config.yaml"
+[kubelet-start] Writing kubelet environment file with flags to file "/var/lib/kubelet/kubeadm-flags.env"
+[kubelet-start] Starting the kubelet
+[kubelet-check] Waiting for a healthy kubelet at http://127.0.0.1:10248/healthz. This can take up to 4m0s
+[kubelet-check] The kubelet is healthy after 1.007636226s
+[kubelet-start] Waiting for the kubelet to perform the TLS Bootstrap
+
+This node has joined the cluster:
+* Certificate signing request was sent to apiserver and a response was received.
+* The Kubelet was informed of the new secure connection details.
+
+Run 'kubectl get nodes' on the control-plane to see this node join the cluster.
+
+<<<<
+
+6. Verify
+kubectl get nodes -o wide      --both Ready, INTERNAL-IP should be 192.168.56.x
+kubectl get pods -A
+kubectl create deployment web --image=nginx --replicas=2
+kubectl expose deployment web --type=NodePort --port=80
+kubectl get svc web            -- browse http://192.168.56.11:<nodeport> from Windows
+
+
+7. Adding a third node later
+
+Clone nothing. Just create a new VM, repeat step 3 with IP 192.168.56.12 and the matching --node-ip, then run the join command.
+
+Common gotchas
+Node shows 10.0.2.15 as INTERNAL-IP: --node-ip was missing in /etc/default/kubelet. Fix it and run sudo systemctl restart kubelet.
+Pods can't reach each other across nodes: the Flannel --iface is wrong, or the pod CIDR overlaps with a network you use.
+CoreDNS stuck Pending: the CNI isn't up yet.
+Windows host sleeps or hibernates: certificates and etcd can misbehave after a long suspend. Prefer shutting the VMs down cleanly or using snapshots.
+Laptop RAM pressure: stop Hyper-V or WSL2-heavy workloads while the lab is running, since VirtualBox and Hyper-V compete for virtualization.
+Good practice exercises once it's up
+
+Since you're in banking DevOps, a few high-value ones are: RBAC and NetworkPolicies (switch to Calico if you want policy enforcement, since plain Flannel doesn't enforce them), etcd backup and restore, a kubeadm cluster upgrade by one minor version, and metrics-server plus HPA. These are also the core CKA topics if you plan to certify.
+
+If you tell me whether you hit an error at any step, paste the output and I'll help debug. I can also give you a script version of step 3 or a Vagrantfile that automates the whole thing.
